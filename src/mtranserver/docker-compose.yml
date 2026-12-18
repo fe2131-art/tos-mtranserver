@@ -1,0 +1,136 @@
+# ============================================================
+# MTranServer 5 (#880, wave105 draft)
+# - Upstream image xxnuo/mtranserver:5 (Hub tag API, re-measured
+#   2026-12-18 by the upstream-verification worker: amd64
+#   215,854,096 B / arm64 215,469,263 B, tag pushed 2026-12-04,
+#   DRIFT none. Per-arch digests amd64 sha256:005c7a3eacc4... /
+#   arm64 sha256:d340e6420ad3...; the scout value
+#   sha256:53214bae2aac... is the manifest digest, not amd64.
+#   Tag 5 == v5.7.1 build, current latest. LICENSE raw (11,356 B, sha256
+#   43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133
+#   a5e1379c1, Apache License Version 2.0) in
+#   upstream-LICENSE.txt. GitHub: xxnuo/MTranServer.
+# - Single container, C++ engine + web UI at /ui/, EXPOSE
+#   8989. Official compose is this image alone, port 8989,
+#   volumes ./models:/app/models and ./config:/root/.config/mtran.
+#   Firefox translation models are downloaded per language
+#   direction on first use (afterwards reused); Hy-MT3 variants
+#   (1.8b / 30b-a3b) are downloaded separately with
+#   `mtranserver --download hy-mt3-1.8b`. No external DB.
+# - Auth: MT_API_TOKEN is OPTIONAL upstream. This package
+#   sets it: the wrapper below generates a per-install random
+#   token on first boot into /data/.api_token (mode 600) and
+#   prints it ONCE in the Docker log; reuse it on restarts so
+#   plugin URLs keep working. The token is required for the
+#   /imme, /kiss, /deepl, /deeplx, /hcfy and Google-compatible
+#   endpoints (query ?token=, Bearer, or path /{token}/translate).
+#   The .lang tells the user where to find the token.
+# - Non-root procedure (README, raw 2026-12-18, "如需以非 root
+#   用户运行"): mount a writable directory at /data, set
+#   MT_CONFIG_DIR=/data/server, MT_MODEL_DIR=/data/models,
+#   MT_LOG_DIR=/data/logs, user "1000:1000". This draft follows
+#   that documented procedure verbatim. ASSUMPTION (not yet
+#   verified): the upstream verification worker's result is
+#   still open — the boot check must prove the server starts as
+#   uid 1000, writes only under /data, and serves /ui/.
+#   GPU is optional (CPU fallback exists); this package is
+#   CPU-only (MT_CPU_ONLY=true), no /dev/dri mapping.
+# - Healthcheck probe: GET /health (auth-free, {"status":"ok"}),
+#   probed with the node one-liner from the upstream compose.yml
+#   (the image ships no curl/wget — runtime stage is
+#   ca-certificates + libtcmalloc only — but node is present).
+#   /ui/ is also auth-free, but /health is the dedicated probe.
+# - Model download: size and time of the first-direction download
+#   are unknown; the boot check has a light mode (no translation,
+#   no download) and a full mode (one small en->zh translation,
+#   records /data/models size before/after and elapsed time).
+#   Offline mode (MT_OFFLINE=true) is available only after the
+#   needed directions are downloaded; this package ships with
+#   MT_OFFLINE=false so first use can prepare them.
+# - External comms: the server downloads translation models
+#   from the internet on first use of a language direction
+#   (Mozilla Firefox translations service). Upstream ALSO has an
+#   update check (default on: fetches the GitHub releases page
+#   at startup and logs only); this package disables it with
+#   MT_CHECK_UPDATE=false. No telemetry or analytics.
+#   Disclosed in the .lang.
+# - SECURITY: /ui/api/settings is unauthenticated upstream even
+#   when MT_API_TOKEN is set — it returns the token and can change
+#   server settings (MT_ENABLE_UI=false does NOT disable it).
+#   The .lang and Remarks state LAN-only, never expose to the
+#   internet.
+# - No secrets are set in environment as literals (MT_API_TOKEN
+#   is generated at first boot into the appdata folder).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: xxnuo/mtranserver:5
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - MT_HOST=0.0.0.0
+      - MT_PORT=8989
+      - MT_CONFIG_DIR=/data/server
+      - MT_MODEL_DIR=/data/models
+      - MT_LOG_DIR=/data/logs
+      - MT_OFFLINE=false
+      - MT_CPU_ONLY=true
+      - MT_CHECK_UPDATE=false
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/data
+    ports:
+      - "19483:8989"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # MT_API_TOKEN is optional upstream, but this package
+        # always sets one so the translation endpoints are not
+        # open to anyone on the LAN. Generate a per-install
+        # random token on first boot, keep it in the appdata
+        # folder (mode 600), reuse it on restarts so plugin
+        # URLs keep working. Print it ONCE in the Docker log
+        # on first boot; the .lang tells the user where to
+        # find it. The token file lives under /data, so it
+        # survives restarts and upgrades with the models.
+        TOKEN_FILE=/data/.api_token
+        if [ ! -f "$TOKEN_FILE" ]; then
+          TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          printf '%s' "$TOKEN" > "$TOKEN_FILE"
+          chmod 600 "$TOKEN_FILE"
+          echo "MTranServer first boot: generated API token (shown once, keep it safe): $TOKEN"
+        fi
+        export MT_API_TOKEN="$(cat "$TOKEN_FILE")"
+        # The README non-root procedure mounts a writable
+        # directory at /data and points the model, config and
+        # log directories under it (MT_MODEL_DIR, MT_CONFIG_DIR,
+        # MT_LOG_DIR in the compose above). Point HOME at /data
+        # as well so any runtime home-directory writes land in
+        # appdata instead of a root-owned path. Start the
+        # upstream server as-is: the image has NO `mtranserver`
+        # binary on PATH (verified by image inspection
+        # 2026-12-18: `command -v mtranserver` is MISSING; the
+        # real start is the image CMD `node main.js` via the
+        # docker-entrypoint.sh wrapper). So exec node directly:
+        # `exec node /app/main.js` (CWD is /app, but use the
+        # absolute path). /bin/sh + od + tr + head all exist in
+        # the image (verified); curl/wget do NOT exist, so the
+        # healthcheck uses the node one-liner (see below).
+        export HOME=/data
+        exec node /app/main.js
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8989/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19483
+    protocol: http
